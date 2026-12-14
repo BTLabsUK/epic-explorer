@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Epic Explorer - Home</title>
+  <base href="/">
+  <meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/x-icon" href="favicon.ico">
+
+<link rel="stylesheet" href="styles.d09bcecc7e07d1e825ec.css"></head>
+<body class="dark_theme">
+  <app-root></app-root>
+<script src="runtime.070c784113464d9e21e7.js"></script><script src="polyfills-es5.f168d822d8ca3adfc51a.js" nomodule></script><script src="polyfills.8fbe1355087c1e1c79dd.js"></script><script src="scripts.64e86a7254cfef0947b0.js"></script><script src="main.a7ca353cddf38ebfb3a0.js"></script></body>
+
+<script>
+  navigator.serviceWorker.getRegistrations().then(function(registrations) {
+    console.log('checking the  service worker registertion...', registrations);
+    for(let registration of registrations) {
+      registration.unregister();
+     }
+    console.log('service workers unregistered successfully.');
+})
+</script>
+</html>
