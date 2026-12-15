@@ -82,20 +82,26 @@ impl Db {
         Ok(self.0.last_insert_rowid())
     }
 
-    /// Drops a kept node again (the node knows it once more).
-    pub fn forget_seen(&self, id: i64) -> Res<()> {
-        self.0.execute("DELETE FROM seen_nodes WHERE id = ?1", [id])?;
+    /// In one go: drops kept nodes the node knows again, and notes how many peers the node knew per place and version
+    /// (`counts`, JSON), which tells after a restart which peers are new to the node's list.
+    pub fn settle_seen(&self, drop: &[i64], counts: &str) -> Res<()> {
+        let t = self.0.unchecked_transaction()?;
+        for id in drop {
+            t.execute("DELETE FROM seen_nodes WHERE id = ?1", [id])?;
+        }
+        t.execute("INSERT INTO meta(k, v) VALUES('seen_prev', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", [counts])?;
+        t.commit()?;
         Ok(())
     }
 
-    /// Kept nodes last reached at or after `since`, after deleting the older ones: (last, version, place).
-    pub fn seen_kept(&self, since: i64) -> Res<Vec<(i64, String, Option<Value>)>> {
+    /// Kept nodes last reached at or after `since`, after deleting the older ones: (id, last, version, place).
+    pub fn seen_kept(&self, since: i64) -> Res<Vec<(i64, i64, String, Option<Value>)>> {
         self.0.execute("DELETE FROM seen_nodes WHERE last < ?1", [since])?;
-        let mut q = self.0.prepare_cached("SELECT last, ver, place FROM seen_nodes ORDER BY last DESC")?;
+        let mut q = self.0.prepare_cached("SELECT id, last, ver, place FROM seen_nodes ORDER BY last DESC")?;
         let v = q
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(v.into_iter().map(|(last, ver, p)| (last, ver, p.and_then(|s| serde_json::from_str(&s).ok()))).collect())
+        Ok(v.into_iter().map(|(id, last, ver, p)| (id, last, ver, p.and_then(|s| serde_json::from_str(&s).ok()))).collect())
     }
 
     /// Height and hash of the newest block stored.

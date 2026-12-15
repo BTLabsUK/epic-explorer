@@ -7,7 +7,7 @@ use crate::App;
 use axum::body::Bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,10 +99,13 @@ struct Met {
 
 /// The seen list across readings. The node forgets a peer some two weeks after it last reached it; the feed then keeps
 /// that peer itself (place, version, time; no address) until `SEEN_DAYS` have passed. Addresses are held in memory only:
-/// the last reading's, to see which peers left the node's list, and those of kept peers, to drop a kept row when the
-/// node knows the peer again. After a restart a kept peer that comes back is counted twice until its kept row expires.
+/// the last reading's, to see which peers left the node's list and which are new to it, and those of peers kept in this
+/// run, to drop a kept row when the node knows the peer again. Rows kept before a restart have no address: a peer new to
+/// the node's list drops one with its place and version. For the first reading after a restart, "new" comes from how
+/// many peers the node knew per place and version at the last reading (kept in `meta`, no addresses).
 #[derive(Default)]
 struct Memory {
+    read: bool,
     prev: HashMap<String, Met>,
     kept: HashMap<String, (i64, i64)>,
 }
@@ -114,16 +117,30 @@ fn seen_row(place: &Value, ver: &str, last: i64, at: i64) -> Value {
     row
 }
 
+/// Place and version of a peer: all a row kept before a restart can be matched by.
+fn key(ver: &str, place: Option<&Value>) -> String {
+    format!("{ver} {}", place.map(|p| p.to_string()).unwrap_or_default())
+}
+
 /// Rows for the seen list: every peer the node last reached within `SEEN_DAYS` days, from the node's list and from the
 /// feed's own kept peers. Returns the rows, how many had no known place and how many were reached in the last 24 h.
 fn seen(geo: &Geo, peers: &[Value], at: i64, db: &crate::db::Db, mem: &mut Memory) -> Res<(Vec<Value>, usize, usize)> {
-    let since = at - SEEN_DAYS * 86400;
     let mut met = HashMap::new();
     for p in peers {
         let Some(addr) = p["addr"].as_str() else { continue };
         let last = p["last_connected"].as_i64().unwrap_or(0);
         met.insert(addr.to_string(), Met { last, ver: version(p["user_agent"].as_str().unwrap_or("")).to_string(), place: geo.place(addr) });
     }
+    settle(met, at, db, mem)
+}
+
+/// The seen list from one reading of the node's list (by address).
+fn settle(met: HashMap<String, Met>, at: i64, db: &crate::db::Db, mem: &mut Memory) -> Res<(Vec<Value>, usize, usize)> {
+    // an empty list is a node that is starting or failed, not every peer gone: nothing is kept, dropped or counted
+    if met.is_empty() {
+        return Err("the node's peer list is empty".into());
+    }
+    let since = at - SEEN_DAYS * 86400;
     // peers the node has forgotten since the last reading
     // (an error leaves `prev` as it was, so the next try still sees what left; rows kept so far are in `kept`)
     for (addr, m) in &mem.prev {
@@ -132,15 +149,43 @@ fn seen(geo: &Geo, peers: &[Value], at: i64, db: &crate::db::Db, mem: &mut Memor
             mem.kept.insert(addr.clone(), (id, m.last));
         }
     }
-    // kept peers the node knows again, and kept peers too old to count
-    let back: Vec<String> = mem.kept.keys().filter(|a| met.contains_key(*a)).cloned().collect();
-    for a in back {
-        if let Some(&(id, _)) = mem.kept.get(&a) {
-            db.forget_seen(id)?;
-            mem.kept.remove(&a);
+    // peers new to the node's list, per place and version
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in met.values() {
+        *counts.entry(key(&m.ver, m.place.as_ref())).or_default() += 1;
+    }
+    let mut fresh: HashMap<String, usize> = HashMap::new();
+    if mem.read {
+        for (a, m) in &met {
+            if !mem.prev.contains_key(a) && !mem.kept.contains_key(a) {
+                *fresh.entry(key(&m.ver, m.place.as_ref())).or_default() += 1;
+            }
+        }
+    } else if let Some(before) = db.meta("seen_prev")?.and_then(|s| serde_json::from_str::<HashMap<String, usize>>(&s).ok()) {
+        // (no counts, or unreadable ones: nothing is known to be new, nothing is dropped)
+        for (k, n) in &counts {
+            let b = before.get(k).copied().unwrap_or(0);
+            if *n > b {
+                fresh.insert(k.clone(), n - b);
+            }
         }
     }
-    mem.kept.retain(|_, (_, last)| *last >= since);
+    // kept rows the node knows again: by address when kept in this run, else by place and version
+    let mut kept = db.seen_kept(since)?;
+    let mine: HashMap<i64, &String> = mem.kept.iter().map(|(a, (id, _))| (*id, a)).collect();
+    let mut drop = HashSet::new();
+    for (id, _, ver, place) in &kept {
+        let back = match mine.get(id) {
+            Some(a) => met.contains_key(*a),
+            None => fresh.get_mut(&key(ver, place.as_ref())).filter(|n| **n > 0).map(|n| *n -= 1).is_some(),
+        };
+        if back {
+            drop.insert(*id);
+        }
+    }
+    db.settle_seen(&drop.iter().copied().collect::<Vec<_>>(), &serde_json::to_string(&counts)?)?;
+    kept.retain(|(id, ..)| !drop.contains(id));
+    mem.kept.retain(|a, (_, last)| *last >= since && !met.contains_key(a));
     let (mut rows, mut lost, mut day) = (Vec::new(), 0, 0);
     for m in met.values().filter(|m| m.last >= since) {
         if at - m.last <= 86400 {
@@ -151,9 +196,9 @@ fn seen(geo: &Geo, peers: &[Value], at: i64, db: &crate::db::Db, mem: &mut Memor
             None => lost += 1,
         }
     }
-    let kept = db.seen_kept(since)?;
     mem.prev = met;
-    for (last, ver, place) in kept {
+    mem.read = true;
+    for (_, last, ver, place) in kept {
         match place {
             Some(pl) => rows.push(seen_row(&pl, &ver, last, at)),
             None => lost += 1,
@@ -180,9 +225,14 @@ pub async fn run(app: Arc<App>, secret: String, geo: Geo, db_path: String) {
             if at - long_at >= 6 * 3600 {
                 let all = app.node.owner_get("/v1/peers/all", &secret).await?;
                 let db = db.lock().unwrap();
-                let (rows, lost, day) = seen(&geo, all.as_array().map(|a| a.as_slice()).unwrap_or(&[]), at, &db, &mut mem)?;
-                db.count_seen(at / 86400, day as i64)?;
-                (long, long_at, long_lost) = (rows, at, lost);
+                // a failed seen reading is tried again in a minute; the connected list goes on meanwhile
+                match seen(&geo, all.as_array().map(|a| a.as_slice()).unwrap_or(&[]), at, &db, &mut mem) {
+                    Ok((rows, lost, day)) => {
+                        db.count_seen(at / 86400, day as i64)?;
+                        (long, long_at, long_lost) = (rows, at, lost);
+                    }
+                    Err(e) => eprintln!("nodes: seen list: {e}"),
+                }
             }
             let live = app.node.owner_get("/v1/peers/connected", &secret).await?;
             let (rows, lost) = connected(&geo, live.as_array().map(|a| a.as_slice()).unwrap_or(&[]));
@@ -212,11 +262,71 @@ pub async fn run(app: Arc<App>, secret: String, geo: Geo, db_path: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::version;
+    use super::*;
+    use crate::db::Db;
+
+    const DAY: i64 = 86400;
+    const T: i64 = 1_800_000_000;
 
     #[test]
     fn versions_read_from_user_agents() {
         assert_eq!(version("MW/Epic 4.1.2"), "4.1.2");
         assert_eq!(version(""), "unknown");
+    }
+
+    /// How many nodes the seen list counts after a reading of (address, last reached, city).
+    fn count(db: &Db, mem: &mut Memory, at: i64, list: &[(&str, i64, &str)]) -> usize {
+        let met = list.iter().map(|&(a, last, city)| (a.to_string(), Met { last, ver: "4.1.2".into(), place: Some(json!({ "city": city })) })).collect();
+        let (rows, lost, _) = settle(met, at, db, mem).unwrap();
+        rows.len() + lost
+    }
+
+    // a and c share a place and a version; the node forgets a, the feed keeps it, the feed restarts
+    fn forget_and_restart(db: &Db) -> Memory {
+        let mut mem = Memory::default();
+        assert_eq!(count(db, &mut mem, T, &[("a", T, "Oslo"), ("b", T, "Lima"), ("c", T, "Oslo")]), 3);
+        assert_eq!(count(db, &mut mem, T + 20 * DAY, &[("b", T + 20 * DAY, "Lima"), ("c", T + 20 * DAY, "Oslo")]), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 1);
+        Memory::default()
+    }
+
+    #[test]
+    fn a_node_kept_before_a_restart_is_counted_once_when_it_comes_back() {
+        let db = Db::memory().unwrap();
+        let mut mem = forget_and_restart(&db);
+        // c, known all along with the same place and version, does not stand for a
+        assert_eq!(count(&db, &mut mem, T + 21 * DAY, &[("b", T + 21 * DAY, "Lima"), ("c", T + 21 * DAY, "Oslo")]), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 1);
+        assert_eq!(count(&db, &mut mem, T + 22 * DAY, &[("a", T + 22 * DAY, "Oslo"), ("b", T + 22 * DAY, "Lima"), ("c", T + 22 * DAY, "Oslo")]), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_node_that_comes_back_while_the_feed_is_down_is_counted_once() {
+        let db = Db::memory().unwrap();
+        let mut mem = forget_and_restart(&db);
+        let all = [("a", T + 21 * DAY, "Oslo"), ("b", T + 21 * DAY, "Lima"), ("c", T + 21 * DAY, "Oslo")];
+        assert_eq!(count(&db, &mut mem, T + 21 * DAY, &all), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 0);
+        // and in the same run: a leaves, is kept, comes back
+        assert_eq!(count(&db, &mut mem, T + 40 * DAY, &all[1..]), 3);
+        assert_eq!(count(&db, &mut mem, T + 41 * DAY, &all), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_empty_reading_or_unreadable_counts_drop_no_kept_node() {
+        let db = Db::memory().unwrap();
+        let mut mem = forget_and_restart(&db);
+        // the node answers with no peers: the reading fails, the counts of the last good one stay
+        assert!(settle(HashMap::new(), T + 21 * DAY, &db, &mut mem).is_err());
+        let all = [("b", T + 22 * DAY, "Lima"), ("c", T + 22 * DAY, "Oslo")];
+        assert_eq!(count(&db, &mut mem, T + 22 * DAY, &all), 3);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 1);
+        // unreadable counts after a restart: nothing counts as new
+        db.set_meta("seen_prev", "not json").unwrap();
+        let mut mem = Memory::default();
+        assert_eq!(count(&db, &mut mem, T + 23 * DAY, &[("b", T + 23 * DAY, "Lima"), ("c", T + 23 * DAY, "Oslo"), ("d", T + 23 * DAY, "Oslo")]), 4);
+        assert_eq!(db.seen_kept(0).unwrap().len(), 1);
     }
 }
