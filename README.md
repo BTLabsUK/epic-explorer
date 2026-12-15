@@ -103,7 +103,7 @@ All routes answer GET.
 | `/api/block/{height or hash}` | One block with its kernels, inputs and outputs |
 | `/api/kernel/{excess}` | A kernel and its block |
 | `/api/output/{commitment}` | An output and its block |
-| `/api/nodes` | Connected peers and nodes seen in 30 days, by place (when the Nodes page is set up) |
+| `/api/nodes` | Connected peers and nodes seen in 90 days, by place (when the Nodes page is set up) |
 | `/api/health` | 200 while the feed has been level with its node within the last 3 minutes, 503 otherwise |
 
 The `/light` pages show the same data as plain text pages with no script: `/light`, `/light/blocks`,

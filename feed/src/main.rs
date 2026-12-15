@@ -328,7 +328,7 @@ async fn health(State(a): State<Arc<App>>) -> Response {
     (if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
-/// Connected peers and nodes seen in 30 days, by place: no network addresses.
+/// Connected peers and nodes seen in 90 days, by place: no network addresses.
 async fn nodes(State(a): State<Arc<App>>) -> Response {
     json_bytes(a.nodes.read().unwrap().clone(), "public, max-age=30")
 }

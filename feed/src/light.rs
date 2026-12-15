@@ -1065,7 +1065,7 @@ fn nodes_page(nodes: &Value, list: &str) -> Page {
     let seen = list == "seen";
     p.push(sides(
         vec![c("h", "nodes")],
-        vec![a(format!("{BASE}/nodes"), if seen { "" } else { "h" }, "connected"), t("  "), a(format!("{BASE}/nodes?l=seen"), if seen { "h" } else { "" }, "seen, 30 days")],
+        vec![a(format!("{BASE}/nodes"), if seen { "" } else { "h" }, "connected"), t("  "), a(format!("{BASE}/nodes?l=seen"), if seen { "h" } else { "" }, "seen, 90 days")],
     ));
     p.blank();
     let set = &nodes[if seen { "seen" } else { "connected" }];

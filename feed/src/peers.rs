@@ -1,4 +1,4 @@
-//! Nodes: the peers the node is connected to now, and every peer it has met in the last 30 days.
+//! Nodes: the peers the node is connected to now, and every peer it has met in the last `SEEN_DAYS` days.
 //! The node knows them by network address. Addresses are used here only to look up a place (country, city) in an
 //! offline location file, and are never stored or sent on: the explorer shows places, versions and heights.
 use crate::node::Res;
@@ -86,12 +86,15 @@ fn connected(geo: &Geo, peers: &[Value]) -> (Vec<Value>, usize) {
     (rows, lost)
 }
 
-/// Rows for the seen list: every peer the node last reached within 30 days.
+/// How far back the seen list reaches, in days (also the length of its daily trend).
+pub const SEEN_DAYS: i64 = 90;
+
+/// Rows for the seen list: every peer the node last reached within `SEEN_DAYS` days.
 fn seen(geo: &Geo, peers: &[Value], at: i64) -> (Vec<Value>, usize, usize) {
     let (mut rows, mut lost, mut day) = (Vec::new(), 0, 0);
     for p in peers {
         let last = p["last_connected"].as_i64().unwrap_or(0);
-        if at - last > 30 * 86400 {
+        if at - last > SEEN_DAYS * 86400 {
             continue;
         }
         if at - last <= 86400 {
@@ -137,7 +140,7 @@ pub async fn run(app: Arc<App>, secret: String, geo: Geo, db_path: String) {
                     db.count_connected(at, total as i64)?;
                     last_point = at;
                 }
-                (db.connected_trend(at - 86400)?, db.seen_trend(at / 86400 - 29)?)
+                (db.connected_trend(at - 86400)?, db.seen_trend(at / 86400 - (SEEN_DAYS - 1))?)
             };
             let body = json!({
                 "connected": { "updated": at, "tip": app.tip.load(std::sync::atomic::Ordering::Relaxed), "count": total, "unplaced": lost, "rows": rows, "trend": trend },

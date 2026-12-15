@@ -2769,7 +2769,7 @@ window.CH = (() => {
   const last = a => a[a.length - 1];
 
   /* Nodes: two sample sets placed in real cities; no network addresses anywhere on the site.
-     live = peers connected to the explorer's own node right now; seen = every node met in the last 30 days, refreshed a few times a day.
+     live = peers connected to the explorer's own node right now; seen = every node met in the last 90 days, refreshed a few times a day.
      Each row: country, ISO numeric id, cities, how many in live, how many in seen. */
   const NPL = [
     ['Germany', '276', [['Frankfurt', 8.68, 50.11], ['Berlin', 13.4, 52.52], ['Nuremberg', 11.08, 49.45], ['Falkenstein', 12.37, 50.48]], 9, 58],
@@ -2819,15 +2819,15 @@ window.CH = (() => {
   };
   const grp = nd => Object.values(nd.reduce((m, x) => { (m[x.city] = m[x.city] || { city: x.city, country: x.country, lon: x.lon, lat: x.lat, nodes: [] }).nodes.push(x); return m; }, {})).sort((a, b) => b.nodes.length - a.nodes.length);
   const SETS = { live: mkSet(77, 0, false), seen: mkSet(4241, 1, true) }, GRP = { live: grp(SETS.live), seen: grp(SETS.seen) };
-  let ND = SETS.live, NG = GRP.live;
+  let ND = SETS.seen, NG = GRP.seen;
   const useSet = k => { NM.set = k; ND = SETS[k]; NG = GRP[k]; NM.sel = null; NM.page = 0; };
   let UPD = Math.floor((E.NOW - 3 * 3600) / 21600) * 21600; const PER = 25;
-  /* small trends for the first tile: connected peers through the last 24 h, nodes seen per day through 30 days (sample) */
+  /* small trends for the first tile: connected peers through the last 24 h, nodes seen per day through 90 days (sample) */
   const trend = (seed, n, mid, sway, end) => { let s = seed, v = mid; const r = () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff, out = []; for (let i = 0; i < n; i++) { v += (r() - .5) * sway + (mid - v) * .15; out.push(Math.round(v)); } out[n - 1] = end; return out; };
-  const TR = { live: trend(91, 48, 37, 3.2, SETS.live.length), seen: trend(57, 30, 205, 34, SETS.seen.filter(x => !x.off).length) };
+  const TR = { live: trend(91, 48, 37, 3.2, SETS.live.length), seen: trend(57, 90, 205, 34, SETS.seen.filter(x => !x.off).length) };
   const ago = h => h < 1 ? Math.max(1, Math.round(h * 60)) + ' min' : h < 48 ? Math.round(h) + ' h' : Math.round(h / 24) + ' days';
   const REG = { World: null, Europe: [-12, 35, 32, 62], Americas: [-128, -36, -34, 56], 'Asia Pacific': [95, -42, 156, 48] };
-  const NM = { set: 'live', reg: 'World', view: 'over', sel: null, page: 0, feats: null, gl: null };
+  const NM = { set: 'seen', reg: 'World', view: 'over', sel: null, page: 0, feats: null, gl: null };
   /* real node lists from the feed take the place of the samples: the same fields, still no addresses */
   const vl = v => v === 'unknown' ? 'Unknown version' : 'MW/Epic ' + v;
   const vnum = v => v.split('.').reduce((n, part) => n * 1000 + (parseInt(part, 10) || 0), 0);
@@ -2879,7 +2879,7 @@ window.CH = (() => {
         <section class="a-stats">${live
           ? fig('Connected now', n, '', tr.length > 1 ? `<p class="num">${lo} to ${hi} in 24 h</p>` : '', tr.length > 1 ? CH.spark(tr) : '') + fig('At the latest height', on, pc(on), bar(on) + `<p class="num">${n - on} behind</p>`)
             + fig('On the newest version', nw[1], pc(nw[1]), bar(nw[1]) + `<p>${nw[0]}</p>`) + fig('Countries', ctry.length, '', top)
-          : fig('Seen in 30 days', F.int(n), '', tr.length > 1 ? `<p class="num">${lo} to ${hi} a day</p>` : '', tr.length > 1 ? CH.spark(tr) : '') + fig('Seen in the last 24 h', on, pc(on), bar(on) + `<p class="num">${n - on} earlier</p>`)
+          : fig('Seen in 90 days', F.int(n), '', tr.length > 1 ? `<p class="num">${lo} to ${hi} a day</p>` : '', tr.length > 1 ? CH.spark(tr) : '') + fig('Seen in the last 24 h', on, pc(on), bar(on) + `<p class="num">${n - on} earlier</p>`)
             + fig('On the newest version', nw[1], pc(nw[1]), bar(nw[1]) + `<p>${nw[0]}</p>`) + fig('Countries', ctry.length, '', top)}</section>
         <section class="a-cs" id="nd-mapw"><header class="a-ch"><div class="seg" id="nd-view" role="group" aria-label="Map"><button aria-pressed="${NM.view === 'over'}" data-k="over">Overview</button><button aria-pressed="${NM.view === 'detail'}" data-k="detail">Detailed</button></div>
             <div class="pills" id="nd-reg" role="group" aria-label="Region">${Object.keys(REG).map(k => `<button aria-pressed="${NM.reg === k}" data-k="${k}">${k}</button>`).join('')}</div>
@@ -2984,7 +2984,7 @@ window.CH = (() => {
       res: () => Object.fromEntries(ALGS.map(k => [E.ALG[k].name.toLowerCase(), { hardware: E.ALG[k].hw, hashrate: +last(E.hr[k]).toFixed(2), difficulty: Math.round(last(E.df[k])), blocks_24h: yest[k], share_24h: +(yest[k] / ytot).toFixed(4), target_share: TARGET[k] / 100 }])) },
     { id: 'pools', path: '/pools', sum: 'Pools and their share of each algorithm.',
       res: () => ({ items: [{ name: 'IniAku', miners: 1045, randomx: { share: .69, hashrate: 10.37 }, progpow: { share: .79, hashrate: 15.69 }, cuckoo: { hashrate: 55943 } }, { name: 'Epicmine', miners: null }] }) },
-    { id: 'nodes', path: '/nodes', q: '?limit=3', sum: 'Nodes: the peers connected to the explorer now, or every node seen in 30 days.', params: [['set', 'query', 'connected, seen', 'connected'], ['limit', 'query', 'integer', '50']],
+    { id: 'nodes', path: '/nodes', q: '?limit=3', sum: 'Nodes: the peers connected to the explorer now, or every node seen in 90 days.', params: [['set', 'query', 'connected, seen', 'connected'], ['limit', 'query', 'integer', '50']],
       res: () => ({ set: 'connected', count: SETS.live.length, items: SETS.live.slice(0, 3).map(x => ({ user_agent: 'MW/Epic ' + x.ver, height: E.head() - x.lag, direction: x.dir.toLowerCase(), city: x.city, country: x.country, lat: x.lat, lon: x.lon, last_seen: x.seen })) }) },
     { g: 'Charts', id: 'charts', path: '/charts/{series}', q: '?range=90d', sum: 'Points for one chart, already added up per day.', arg: ['series', Object.keys(SER).join(', '), () => 'transactions'], params: [['range', 'query', '30d, 90d, 1y, all', '90d']],
       res: v => SER[v] && { series: v, unit: SER[v][1], step: '1d', count: 90, points: E.dx.slice(-4).map((t, i) => [Math.round(t), +SER[v][0][E.dx.length - 4 + i].toFixed(3)]) } },
@@ -2998,7 +2998,7 @@ window.CH = (() => {
     { id: 'block', path: '/api/block/{height}', sum: 'One block with its kernels, inputs and outputs. A block hash works in place of the height.', arg: ['height', 'height or hash', () => String(E.head())] },
     { id: 'kernel', path: '/api/kernel/{excess}', sum: 'One kernel and the block it is in.', arg: ['excess', '33 bytes, hex', () => (E.live.sample || {}).excess || ''] },
     { id: 'output', path: '/api/output/{commit}', sum: 'One output: the block it is in and the block that spent it.', arg: ['commit', '33 bytes, hex', () => (E.live.sample || {}).commit || ''] },
-    { g: 'Network', id: 'nodes', path: '/api/nodes', sum: 'The peers connected to the explorer now, and every node seen in 30 days, by place.' },
+    { g: 'Network', id: 'nodes', path: '/api/nodes', sum: 'The peers connected to the explorer now, and every node seen in 90 days, by place.' },
     { id: 'health', path: '/api/health', sum: 'Whether the explorer is level with its node.' },
     { g: 'Charts', id: 'daily', path: '/api/series/daily', sum: 'One point a day since the first block, as columns.' },
     { id: 'recent', path: '/api/series/recent', sum: 'One point an hour for the last two weeks, as columns.' },
