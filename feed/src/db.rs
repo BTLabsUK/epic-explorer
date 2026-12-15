@@ -20,6 +20,9 @@ CREATE INDEX IF NOT EXISTS outputs_spent ON outputs(spent_at) WHERE spent_at IS 
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS peer_counts(ts INTEGER PRIMARY KEY, connected INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS seen_days(day INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+-- nodes the node has forgotten but the feed still counts as seen: place, version and time only, no address or other id
+CREATE TABLE IF NOT EXISTS seen_nodes(id INTEGER PRIMARY KEY, last INTEGER NOT NULL, ver TEXT NOT NULL, place TEXT);
+CREATE INDEX IF NOT EXISTS seen_nodes_last ON seen_nodes(last);
 CREATE TABLE IF NOT EXISTS days_ext(day INTEGER PRIMARY KEY, tx INTEGER, inputs INTEGER, outputs INTEGER, avg_fee REAL, source TEXT NOT NULL);
 ";
 
@@ -71,6 +74,28 @@ impl Db {
         let mut q = self.0.prepare_cached("SELECT n FROM seen_days WHERE day >= ?1 ORDER BY day")?;
         let v = q.query_map([since_day], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
         Ok(v)
+    }
+
+    /// Keeps a node the node has forgotten: when it last reached it, its version and its place (None: no known place).
+    pub fn keep_seen(&self, last: i64, ver: &str, place: Option<&Value>) -> Res<i64> {
+        self.0.execute("INSERT INTO seen_nodes(last, ver, place) VALUES(?1, ?2, ?3)", params![last, ver, place.map(|p| p.to_string())])?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    /// Drops a kept node again (the node knows it once more).
+    pub fn forget_seen(&self, id: i64) -> Res<()> {
+        self.0.execute("DELETE FROM seen_nodes WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Kept nodes last reached at or after `since`, after deleting the older ones: (last, version, place).
+    pub fn seen_kept(&self, since: i64) -> Res<Vec<(i64, String, Option<Value>)>> {
+        self.0.execute("DELETE FROM seen_nodes WHERE last < ?1", [since])?;
+        let mut q = self.0.prepare_cached("SELECT last, ver, place FROM seen_nodes ORDER BY last DESC")?;
+        let v = q
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(v.into_iter().map(|(last, ver, p)| (last, ver, p.and_then(|s| serde_json::from_str(&s).ok()))).collect())
     }
 
     /// Height and hash of the newest block stored.

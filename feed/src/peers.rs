@@ -1,6 +1,7 @@
 //! Nodes: the peers the node is connected to now, and every peer it has met in the last `SEEN_DAYS` days.
 //! The node knows them by network address. Addresses are used here only to look up a place (country, city) in an
-//! offline location file, and are never stored or sent on: the explorer shows places, versions and heights.
+//! offline location file and to tell readings apart in memory; they are never stored or sent on: the explorer shows
+//! places, versions and heights.
 use crate::node::Res;
 use crate::App;
 use axum::body::Bytes;
@@ -89,26 +90,76 @@ fn connected(geo: &Geo, peers: &[Value]) -> (Vec<Value>, usize) {
 /// How far back the seen list reaches, in days (also the length of its daily trend).
 pub const SEEN_DAYS: i64 = 90;
 
-/// Rows for the seen list: every peer the node last reached within `SEEN_DAYS` days.
-fn seen(geo: &Geo, peers: &[Value], at: i64) -> (Vec<Value>, usize, usize) {
-    let (mut rows, mut lost, mut day) = (Vec::new(), 0, 0);
+/// A peer of the node's list as the seen list needs it.
+struct Met {
+    last: i64,
+    ver: String,
+    place: Option<Value>,
+}
+
+/// The seen list across readings. The node forgets a peer some two weeks after it last reached it; the feed then keeps
+/// that peer itself (place, version, time; no address) until `SEEN_DAYS` have passed. Addresses are held in memory only:
+/// the last reading's, to see which peers left the node's list, and those of kept peers, to drop a kept row when the
+/// node knows the peer again. After a restart a kept peer that comes back is counted twice until its kept row expires.
+#[derive(Default)]
+struct Memory {
+    prev: HashMap<String, Met>,
+    kept: HashMap<String, (i64, i64)>,
+}
+
+fn seen_row(place: &Value, ver: &str, last: i64, at: i64) -> Value {
+    let mut row = place.clone();
+    row["ver"] = json!(ver);
+    row["hrs"] = json!(((at - last).max(0) as f64 / 360.0).round() / 10.0);
+    row
+}
+
+/// Rows for the seen list: every peer the node last reached within `SEEN_DAYS` days, from the node's list and from the
+/// feed's own kept peers. Returns the rows, how many had no known place and how many were reached in the last 24 h.
+fn seen(geo: &Geo, peers: &[Value], at: i64, db: &crate::db::Db, mem: &mut Memory) -> Res<(Vec<Value>, usize, usize)> {
+    let since = at - SEEN_DAYS * 86400;
+    let mut met = HashMap::new();
     for p in peers {
+        let Some(addr) = p["addr"].as_str() else { continue };
         let last = p["last_connected"].as_i64().unwrap_or(0);
-        if at - last > SEEN_DAYS * 86400 {
-            continue;
+        met.insert(addr.to_string(), Met { last, ver: version(p["user_agent"].as_str().unwrap_or("")).to_string(), place: geo.place(addr) });
+    }
+    // peers the node has forgotten since the last reading
+    // (an error leaves `prev` as it was, so the next try still sees what left; rows kept so far are in `kept`)
+    for (addr, m) in &mem.prev {
+        if m.last >= since && !met.contains_key(addr) && !mem.kept.contains_key(addr) {
+            let id = db.keep_seen(m.last, &m.ver, m.place.as_ref())?;
+            mem.kept.insert(addr.clone(), (id, m.last));
         }
-        if at - last <= 86400 {
+    }
+    // kept peers the node knows again, and kept peers too old to count
+    let back: Vec<String> = mem.kept.keys().filter(|a| met.contains_key(*a)).cloned().collect();
+    for a in back {
+        if let Some(&(id, _)) = mem.kept.get(&a) {
+            db.forget_seen(id)?;
+            mem.kept.remove(&a);
+        }
+    }
+    mem.kept.retain(|_, (_, last)| *last >= since);
+    let (mut rows, mut lost, mut day) = (Vec::new(), 0, 0);
+    for m in met.values().filter(|m| m.last >= since) {
+        if at - m.last <= 86400 {
             day += 1;
         }
-        let Some(mut row) = p["addr"].as_str().and_then(|a| geo.place(a)) else {
-            lost += 1;
-            continue;
-        };
-        row["ver"] = json!(version(p["user_agent"].as_str().unwrap_or("")));
-        row["hrs"] = json!(((at - last).max(0) as f64 / 360.0).round() / 10.0);
-        rows.push(row);
+        match &m.place {
+            Some(pl) => rows.push(seen_row(pl, &m.ver, m.last, at)),
+            None => lost += 1,
+        }
     }
-    (rows, lost, day)
+    let kept = db.seen_kept(since)?;
+    mem.prev = met;
+    for (last, ver, place) in kept {
+        match place {
+            Some(pl) => rows.push(seen_row(&pl, &ver, last, at)),
+            None => lost += 1,
+        }
+    }
+    Ok((rows, lost, day))
 }
 
 /// Keeps `/api/nodes` fresh: the connected list every minute, the long list every six hours.
@@ -122,13 +173,15 @@ pub async fn run(app: Arc<App>, secret: String, geo: Geo, db_path: String) {
     };
     let (mut long, mut long_at, mut long_lost): (Vec<Value>, i64, usize) = (Vec::new(), 0, 0);
     let mut last_point = 0i64;
+    let mut mem = Memory::default();
     loop {
         let at = now();
         let r: Res<()> = async {
             if at - long_at >= 6 * 3600 {
                 let all = app.node.owner_get("/v1/peers/all", &secret).await?;
-                let (rows, lost, day) = seen(&geo, all.as_array().map(|a| a.as_slice()).unwrap_or(&[]), at);
-                db.lock().unwrap().count_seen(at / 86400, day as i64)?;
+                let db = db.lock().unwrap();
+                let (rows, lost, day) = seen(&geo, all.as_array().map(|a| a.as_slice()).unwrap_or(&[]), at, &db, &mut mem)?;
+                db.count_seen(at / 86400, day as i64)?;
                 (long, long_at, long_lost) = (rows, at, lost);
             }
             let live = app.node.owner_get("/v1/peers/connected", &secret).await?;
